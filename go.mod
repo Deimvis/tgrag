@@ -6,6 +6,7 @@ require (
 	github.com/Deimvis-go/valid v0.2.0
 	github.com/Deimvis/go-ext/go1.25 v1.1.0
 	github.com/anthropics/anthropic-sdk-go v1.82.0
+	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/charmbracelet/fang v1.0.0
 	github.com/charmbracelet/huh v1.0.0
 	github.com/coder/websocket v1.8.15
@@ -28,7 +29,6 @@ require (
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
 	github.com/buger/jsonparser v1.1.2 // indirect
 	github.com/catppuccin/go v0.3.0 // indirect
-	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/charmbracelet/bubbles v0.21.1-0.20250623103423-23b8fd6302d7 // indirect
 	github.com/charmbracelet/bubbletea v1.3.6 // indirect

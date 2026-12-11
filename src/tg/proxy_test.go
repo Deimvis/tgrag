@@ -54,7 +54,9 @@ func TestTelegramResolverProxyEnvironment(t *testing.T) {
 					t.Setenv("HTTPS_PROXY", server.URL)
 				}
 			}
-			resolver := newTelegramResolver()
+			resolver, actProxyConfigured := newTelegramResolver()
+			expProxyConfigured := test.environment["HTTPS_PROXY"] != "" || test.environment["HTTP_PROXY"] != "" || test.environment["https_proxy"] != ""
+			require.Equal(t, expProxyConfigured, actProxyConfigured)
 			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			defer cancel()
 			_, err := resolver.Primary(ctx, 1, dcs.List{Domains: map[int]string{1: "wss://telegram.invalid/apiws"}})
@@ -118,7 +120,9 @@ func TestTelegramResolverProxyAuthentication(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", proxy.String())
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	_, err = newTelegramResolver().Primary(ctx, 1, dcs.List{Domains: map[int]string{1: "wss://telegram.invalid/apiws"}})
+	resolver, actProxyConfigured := newTelegramResolver()
+	require.True(t, actProxyConfigured)
+	_, err = resolver.Primary(ctx, 1, dcs.List{Domains: map[int]string{1: "wss://telegram.invalid/apiws"}})
 	require.Error(t, err)
 	select {
 	case header := <-headers:
