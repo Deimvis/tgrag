@@ -11,17 +11,17 @@ import (
 	"golang.org/x/net/http/httpproxy"
 )
 
-func newTelegramResolver() dcs.Resolver {
+func newTelegramResolver() (dcs.Resolver, bool) {
 	client := newTelegramHttpClient(httpproxy.FromEnvironment())
 	if client == nil {
-		return telegram.TDesktopResolver()
+		return telegram.TDesktopResolver(), false
 	}
 	return dcs.Websocket(dcs.WebsocketOptions{
 		DialOptions: &websocket.DialOptions{
 			HTTPClient:   client,
 			Subprotocols: []string{"binary"},
 		},
-	})
+	}), true
 }
 
 func newTelegramHttpClient(config *httpproxy.Config) *http.Client {

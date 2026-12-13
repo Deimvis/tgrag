@@ -32,17 +32,11 @@ func runSetup(ctx context.Context, configFilePath string) error {
 	if err != nil {
 		return err
 	}
-	err = runApp(ctx, configFilePath, func(client *tg.Client) error {
-		return client.Login(ctx, tg.NewTerminalAuthenticator(""))
-	})
-	if err != nil {
-		return err
-	}
 	var dialogs []models.Chat
 	err = runApp(ctx, configFilePath, func(client *tg.Client) error {
-		fmt.Fprintln(os.Stderr, "loading chat list from Telegram...")
-		dialogs, err = client.ListDialogs(ctx)
-		return err
+		var listErr error
+		dialogs, listErr = client.LoginAndListDialogs(ctx, tg.NewTerminalAuthenticator(""))
+		return listErr
 	})
 	if err != nil {
 		return err

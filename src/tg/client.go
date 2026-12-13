@@ -10,14 +10,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/gotd/contrib/middleware/floodwait"
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
+	"github.com/gotd/td/telegram/dcs"
 	"github.com/gotd/td/telegram/message/peer"
 	"github.com/gotd/td/telegram/query"
 	"github.com/gotd/td/telegram/query/dialogs"
 	tgapi "github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 
 	"github.com/Deimvis/tgrag/src/configs"
 	"github.com/Deimvis/tgrag/src/indexer"
@@ -25,17 +29,39 @@ import (
 	"github.com/Deimvis/tgrag/src/storage"
 )
 
-const upsertBatchSize = 500
+const (
+	upsertBatchSize     = 500
+	dialogBatchSize     = 100
+	dialTimeout         = 15 * time.Second
+	maxReconnectRetries = 2
+	maxFloodWait        = 10 * time.Minute
+	reconnectInitial    = 500 * time.Millisecond
+	reconnectMax        = 2 * time.Second
+)
 
 type Client struct {
-	cfg     configs.Config
-	storage *storage.Storage
-	indexer *indexer.Indexer
-	log     io.Writer
+	cfg                 configs.Config
+	storage             *storage.Storage
+	indexer             *indexer.Indexer
+	log                 io.Writer
+	resolver            dcs.Resolver
+	dialTimeout         time.Duration
+	maxReconnectRetries uint64
+	reconnectInitial    time.Duration
+	reconnectMax        time.Duration
 }
 
 func New(cfg configs.Config, storage *storage.Storage, indexer *indexer.Indexer) *Client {
-	return &Client{cfg: cfg, storage: storage, indexer: indexer, log: os.Stderr}
+	return &Client{
+		cfg:                 cfg,
+		storage:             storage,
+		indexer:             indexer,
+		log:                 os.Stderr,
+		dialTimeout:         dialTimeout,
+		maxReconnectRetries: maxReconnectRetries,
+		reconnectInitial:    reconnectInitial,
+		reconnectMax:        reconnectMax,
+	}
 }
 
 type SyncOptions struct {
@@ -49,28 +75,47 @@ type SyncResult struct {
 }
 
 func (c *Client) Login(ctx context.Context, authenticator auth.UserAuthenticator) error {
-	return c.run(ctx, authenticator, func(ctx context.Context, client *telegram.Client) error {
-		self, err := client.Self(ctx)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(c.log, "logged in as %s (id=%d)\n", userName(self), self.ID)
-		return os.Chmod(c.cfg.SessionFilePath(), 0o600)
-	})
+	return c.run(ctx, authenticator, c.finishLogin)
 }
 
 var ErrChatSelectionNotConfigured = errors.New("chat selection is not configured, run `tgrag setup` to choose which chats to sync")
 
-func (c *Client) ListDialogs(ctx context.Context) ([]models.Chat, error) {
+func (c *Client) LoginAndListDialogs(ctx context.Context, authenticator auth.UserAuthenticator) ([]models.Chat, error) {
 	var result []models.Chat
-	err := c.run(ctx, nil, func(ctx context.Context, client *telegram.Client) error {
-		return query.GetDialogs(client.API()).BatchSize(100).ForEach(ctx, func(ctx context.Context, elem dialogs.Elem) error {
-			chat, ok := c.chatFromDialog(elem)
-			if ok {
-				result = append(result, chat)
-			}
-			return nil
-		})
+	err := c.run(ctx, authenticator, func(ctx context.Context, client *telegram.Client) error {
+		err := c.finishLogin(ctx, client)
+		if err != nil {
+			return err
+		}
+		result, err = c.listDialogsFromApi(ctx, client.API())
+		return err
+	})
+	return result, err
+}
+
+func (c *Client) finishLogin(ctx context.Context, client *telegram.Client) error {
+	self, err := client.Self(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(c.log, "logged in as %s (id=%d)\n", userName(self), self.ID)
+	return os.Chmod(c.cfg.SessionFilePath(), 0o600)
+}
+
+func (c *Client) listDialogsFromApi(ctx context.Context, api *tgapi.Client) ([]models.Chat, error) {
+	fmt.Fprintln(c.log, "loading chat list from Telegram...")
+	var result []models.Chat
+	seenCount := 0
+	err := query.GetDialogs(api).BatchSize(dialogBatchSize).ForEach(ctx, func(ctx context.Context, elem dialogs.Elem) error {
+		seenCount++
+		chat, ok := c.chatFromDialog(elem)
+		if ok {
+			result = append(result, chat)
+		}
+		if seenCount%dialogBatchSize == 0 {
+			fmt.Fprintf(c.log, "  loaded %d dialogs (%d chats)...\n", seenCount, len(result))
+		}
+		return nil
 	})
 	return result, err
 }
@@ -296,15 +341,30 @@ func (c *Client) run(ctx context.Context, authenticator auth.UserAuthenticator, 
 	if err != nil {
 		return err
 	}
-	waiter := floodwait.NewSimpleWaiter().WithMaxWait(10 * time.Minute)
+	resolver := c.resolver
+	isProxyConfigured := false
+	if resolver == nil {
+		resolver, isProxyConfigured = newTelegramResolver()
+	}
+	if isProxyConfigured {
+		fmt.Fprintln(c.log, "connecting to Telegram via proxy...")
+	} else {
+		fmt.Fprintln(c.log, "connecting to Telegram...")
+	}
+	waiter := floodwait.NewSimpleWaiter().WithMaxWait(maxFloodWait)
 	client := telegram.NewClient(c.cfg.Telegram.ApiId, apiHash, telegram.Options{
-		SessionStorage: &session.FileStorage{Path: c.cfg.SessionFilePath()},
-		Middlewares:    []telegram.Middleware{waiter},
-		NoUpdates:      true,
-		Device:         telegram.DeviceTDesktopWindows(),
-		Resolver:       newTelegramResolver(),
+		SessionStorage:      &session.FileStorage{Path: c.cfg.SessionFilePath()},
+		Middlewares:         []telegram.Middleware{waiter, newFloodWaitLogger(c.log, maxFloodWait)},
+		NoUpdates:           true,
+		Device:              telegram.DeviceTDesktopWindows(),
+		Resolver:            resolver,
+		DialTimeout:         c.dialTimeout,
+		ReconnectionBackoff: c.newReconnectionBackoff,
+		OnDead: func(err error) {
+			fmt.Fprintf(c.log, "telegram connection failed: %v\n", err)
+		},
 	})
-	return client.Run(ctx, func(ctx context.Context) error {
+	err = client.Run(ctx, func(ctx context.Context) error {
 		status, err := client.Auth().Status(ctx)
 		if err != nil {
 			return fmt.Errorf("get auth status: %w", err)
@@ -323,5 +383,33 @@ func (c *Client) run(ctx context.Context, authenticator auth.UserAuthenticator, 
 			}
 		}
 		return fn(ctx, client)
+	})
+	if err == nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+func (c *Client) newReconnectionBackoff() backoff.BackOff {
+	b := backoff.NewExponentialBackOff()
+	b.MaxElapsedTime = 0
+	b.InitialInterval = c.reconnectInitial
+	b.MaxInterval = c.reconnectMax
+	return backoff.WithMaxRetries(b, c.maxReconnectRetries)
+}
+
+func newFloodWaitLogger(log io.Writer, maxWait time.Duration) telegram.Middleware {
+	return telegram.MiddlewareFunc(func(next tgapi.Invoker) telegram.InvokeFunc {
+		return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+			err := next.Invoke(ctx, input, output)
+			if err == nil {
+				return nil
+			}
+			wait, isFloodWait := tgerr.AsFloodWait(err)
+			if isFloodWait && wait <= maxWait {
+				fmt.Fprintf(log, "telegram rate limit: waiting %s...\n", wait)
+			}
+			return err
+		}
 	})
 }
