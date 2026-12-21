@@ -211,3 +211,59 @@ func TestListDialogsFromApiLogsProgressAndFilters(t *testing.T) {
 	require.Contains(t, log.String(), "loading chat list from Telegram...")
 	require.Contains(t, log.String(), "loaded 100 dialogs (99 chats)...")
 }
+
+func TestListDialogsFromApiSkipsForbiddenTrailingChat(t *testing.T) {
+	var log bytes.Buffer
+	client := newTestClient(t, stubResolver{}, &log)
+	callCount := 0
+	var secondOffsetPeer tgapi.InputPeerClass
+	invoker := telegram.InvokeFunc(func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+		callCount++
+		req, ok := input.(*tgapi.MessagesGetDialogsRequest)
+		require.True(t, ok)
+		box, ok := output.(*tgapi.MessagesDialogsBox)
+		require.True(t, ok)
+		if callCount == 1 {
+			box.Dialogs = &tgapi.MessagesDialogsSlice{
+				Count: 3,
+				Dialogs: []tgapi.DialogClass{
+					&tgapi.Dialog{Peer: &tgapi.PeerUser{UserID: 10}, TopMessage: 10},
+					&tgapi.Dialog{Peer: &tgapi.PeerChat{ChatID: 766293871}, TopMessage: 20},
+				},
+				Messages: []tgapi.MessageClass{
+					&tgapi.Message{ID: 10, PeerID: &tgapi.PeerUser{UserID: 10}, Date: 1000},
+					&tgapi.Message{ID: 20, PeerID: &tgapi.PeerChat{ChatID: 766293871}, Date: 900},
+				},
+				Users: []tgapi.UserClass{
+					&tgapi.User{ID: 10, FirstName: "Bob"},
+				},
+				Chats: []tgapi.ChatClass{
+					&tgapi.ChatForbidden{ID: 766293871, Title: "Old Group"},
+				},
+			}
+			return nil
+		}
+		secondOffsetPeer = req.OffsetPeer
+		box.Dialogs = &tgapi.MessagesDialogs{
+			Dialogs: []tgapi.DialogClass{
+				&tgapi.Dialog{Peer: &tgapi.PeerUser{UserID: 20}, TopMessage: 30},
+			},
+			Messages: []tgapi.MessageClass{
+				&tgapi.Message{ID: 30, PeerID: &tgapi.PeerUser{UserID: 20}, Date: 800},
+			},
+			Users: []tgapi.UserClass{
+				&tgapi.User{ID: 20, FirstName: "Alice"},
+			},
+		}
+		return nil
+	})
+	act, err := client.listDialogsFromApi(context.Background(), tgapi.NewClient(invoker))
+	require.NoError(t, err)
+	require.Equal(t, 2, callCount)
+	require.Equal(t, &tgapi.InputPeerChat{ChatID: 766293871}, secondOffsetPeer)
+	require.Len(t, act, 2)
+	require.Equal(t, int64(10), act[0].Id)
+	require.Equal(t, "Bob", act[0].Title)
+	require.Equal(t, int64(20), act[1].Id)
+	require.Equal(t, "Alice", act[1].Title)
+}

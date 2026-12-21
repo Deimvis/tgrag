@@ -13,7 +13,7 @@
         pname = "tgrag";
         version = "0.1.0";
         src = ./.;
-        vendorHash = "sha256-uALZF9GzFsbhYsQxI1MmGwTgOohfnBJT3wNbQW+j0n4=";
+        vendorHash = "sha256-Y2lMhkoUB5zf6E0oWUwHAbEz1rArGHMqk0B4vq4oZGY=";
         subPackages = [ "cmd/tgrag" ];
         env.CGO_ENABLED = 0;
         meta.mainProgram = "tgrag";
